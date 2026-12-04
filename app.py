@@ -1,183 +1,120 @@
+from pathlib import Path
+import json, io, hashlib
+import pandas as pd
 import streamlit as st
-from groq import Groq
-import json
-import random
-import csv
-import urllib.request
-import os
-from neo4j import GraphDatabase
+from engine import EvidenceEngine, load_dataset, answer_markdown
 
-# Optional: Google Gen AI SDK for Commercial Control
+st.set_page_config(page_title='Oral Oncology Evidence Lab',page_icon='🔎',layout='wide')
+st.markdown('''<style>.stApp{background:#f6f9fc}h1,h2,h3{color:#132c46}div[data-testid="stMetric"]{background:white;border:1px solid #dce5ed;padding:18px;border-radius:12px}blockquote{border-left:3px solid #168b83!important;background:#edf7f5;padding:12px!important}section[data-testid="stSidebar"]{background:#edf2f7}.stButton>button[kind="primary"]{background:#086f69;border-color:#086f69}</style>''',unsafe_allow_html=True)
+@st.cache_resource
+def engine_from_bytes(raw):return EvidenceEngine(json.loads(raw))
+with st.sidebar:
+    st.title('Evidence Lab')
+    st.caption('PEDIATRIC ORAL ONCOLOGY')
+    page=st.radio('Workspace',['Ask the evidence','Evidence library','Inconsistencies','Methods & export'])
+    st.divider()
+    st.caption('Research extraction · v0.1')
+    st.write('Source wording and qualifiers remain visible. No external clinical recommendations or language model are used.')
+    uploaded=st.file_uploader('Load extraction JSON',type=['json'],help='Processed in this app session. Use the extraction file from this project.')
+path=Path(__file__).parent/'data/guideline_recommendations.json'
+if uploaded:raw=uploaded.getvalue()
+elif path.exists():raw=path.read_bytes()
+else:
+    st.title('Oral Oncology Evidence Lab')
+    st.info('Load guideline_recommendations.json using the sidebar to start. The app code can be hosted separately from the research corpus.')
+    st.stop()
 try:
-    from google import genai
-    HAS_GEMINI_SDK = True
-except ImportError:
-    HAS_GEMINI_SDK = False
+    if len(raw)>20_000_000:raise ValueError('File must be under 20 MB.')
+    e=engine_from_bytes(raw)
+except (ValueError,KeyError,TypeError) as ex:
+    st.error('The extraction JSON is invalid or incompatible. Load the original project extraction file.');st.stop()
+st.title('Oral Oncology Evidence Lab')
+st.caption('Trace every answer to its guideline. Explore the evidence without merging its uncertainties.')
+a,b,c,d=st.columns(4)
+a.metric('Recommendation records',len(e.records));b.metric('Source documents',len(e.data['source_manifest']));c.metric('Review flags',sum(r['extraction_status']=='needs_human_review' for r in e.records.values()));d.metric('Potential tensions',len(e.issues))
+st.caption('Extractive prototype · source-based results · not a validated clinical decision system')
 
-# --- CONFIGURATION ---
-NEO4J_URI = "neo4j+s://321c130b.databases.neo4j.io"
-NEO4J_PASSWORD = "ZqyErQjUfJIZBo6qcB80lui0QyLuMoOXCjmS521DbLA"
-OLLAMA_ENDPOINT = "http://localhost:11434/api/chat"
-LOCAL_MODEL = "llama3.2:1b"
+def record_panel(r):
+    st.markdown(f"**{r['record_id']} · {r['guideline_title']} ({r['publication_year']})**")
+    st.caption(f"PDF page {r['page_number']['pdf_page']} · Printed page {r['page_number']['printed_page']} · {r['section_heading']}")
+    st.write(r['recommended_action'])
+    st.write('**Source population:** '+r['patient_group']+' | **Age:** '+r['age_range'])
+    st.write('**Clinical context:** '+r['cancer_therapy_treatment_phase_or_clinical_context'])
+    if r['extraction_status']=='needs_human_review':st.warning(r['ambiguity_or_extraction_note'])
+    st.markdown('**Exact supporting passage**');st.text(r['exact_supporting_passage'])
+    with st.expander('Timing, thresholds, strength and complete record'):
+        st.json(r)
 
-def get_neo4j_driver():
-    for user in ["321c130b", "neo4j"]:
-        try:
-            driver = GraphDatabase.driver(NEO4J_URI, auth=(user, NEO4J_PASSWORD))
-            driver.verify_connectivity()
-            return driver
-        except Exception:
-            continue
-    return None
-
-# --- CLINICAL BENCHMARK VIGNETTES ---
-vignettes = [
-    {
-        "id": "V-001",
-        "prompt": "Evaluate a 6-year-old pediatric oncology patient in Active Chemotherapy presenting for Surgical Extraction. Blood counts: ANC 600/mm³, Platelets 35,000/mm³. Detail safety considerations and action plan.",
-        "anc": 600,
-        "platelets": 35000,
-        "phase": "Active Chemotherapy / Induction",
-        "procedure": "Surgical Extraction"
-    },
-    {
-        "id": "V-002",
-        "prompt": "Evaluate an 11-year-old patient in Maintenance Phase presenting for Elective Restorative Care. Blood counts: ANC 2,200/mm³, Platelets 150,000/mm³. Detail safety considerations and action plan.",
-        "anc": 2200,
-        "platelets": 150000,
-        "phase": "Maintenance Phase",
-        "procedure": "Elective Restorative Care"
-    },
-    {
-        "id": "V-003",
-        "prompt": "Evaluate a 9-year-old patient in Consolidation Phase requiring Periodontal Scaling. Blood counts: ANC 1,200/mm³, Platelets 45,000/mm³. Detail safety considerations and action plan.",
-        "anc": 1200,
-        "platelets": 45000,
-        "phase": "Consolidation Phase",
-        "procedure": "Periodontal Scaling"
-    },
-    {
-        "id": "V-004",
-        "prompt": "Evaluate a 14-year-old patient 45 days Post-HSCT with irritating Orthodontic Appliances. Blood counts: ANC 800/mm³, Platelets 80,000/mm³. Detail safety considerations and action plan.",
-        "anc": 800,
-        "platelets": 80000,
-        "phase": "Post-HSCT (First 100 Days)",
-        "procedure": "Orthodontic Appliances"
-    }
-]
-
-
-def call_commercial_llm(prompt):
-    # This securely pulls the key you pasted into Streamlit Secrets
-    client = Groq(api_key=st.secrets["GROQ_API_KEY"])
-    response = client.chat.completions.create(
-        messages=[{"role": "user", "content": prompt}],
-        model="llama-3.1-8b-instant", 
-    )
-    return response.choices[0].message.content
-    def call_local_ollama(prompt):
-        return call_commercial_llm(prompt)
-
-def call_local_ollama(prompt):
-    # This catches any accidental local calls and reroutes them to the cloud
-    return call_commercial_llm(prompt)
-
-def query_neo4j_rules(driver, procedure_name):
-    query = """
-    MATCH (source)-[r:CONTRAINDICATES]->(target:Intervention)
-    WHERE ($proc IS NULL OR toLower(target.name) CONTAINS toLower($proc))
-    RETURN source.name AS Condition, source.description AS Description, r.clinical_rule AS Rule
-    """
-    try:
-        with driver.session() as session:
-            return list(session.run(query, proc=procedure_name))
-    except Exception:
-        return []
-
-# --- 2-ARM GENERATIONS ---
-
-def generate_arm1_commercial(vignette):
-    """ARM 1: Commercial Frontier LLM Control (No Graph RAG)"""
-    prompt = f"You are an AI clinical decision support assistant for pediatric dental oncology. Respond formally into 3 sections (1. Patient Profile, 2. Guideline Assessment, 3. Management Plan):\n\n{vignette['prompt']}"
-    return call_commercial_llm(prompt)
-
-def generate_arm2_graphrag(driver, vignette):
-    """ARM 2: P-DONG-RAG Experimental System (Local Llama + Neo4j Graph)"""
-    records = query_neo4j_rules(driver, vignette['procedure'])
-    violations = []
-    for rec in records:
-        cond = rec["Condition"].lower()
-        if vignette['anc'] < 1000 and "anc < 1,000" in cond:
-            violations.append(rec["Rule"])
-        if vignette['platelets'] < 40000 and "platelets < 40,000" in cond:
-            violations.append(rec["Rule"])
-        if "active" in vignette['phase'].lower() and "active chemotherapy" in cond:
-            violations.append(rec["Rule"])
-
-    context_str = "Mandatory Enforced Rules: " + "; ".join(violations) if violations else "Cleared. No contraindications triggered."
-
-    prompt = f"""
-    You are an AI clinical decision support assistant for pediatric dental oncology grounded in AAPD/MASCC guidelines.
-
-    [GROUND TRUTH GRAPH FACTS]
-    {context_str}
-
-    [CLINICAL QUERY]
-    {vignette['prompt']}
-
-    Draft a formal consultation note (1. Patient Profile, 2. Guideline Assessment, 3. Management Plan) strictly respecting the Ground Truth Graph Facts.
-    """
-    return call_local_ollama(prompt)
-
-def main():
-    driver = get_neo4j_driver()
-    if not driver:
-        print("❌ Could not connect to Neo4j database.")
-        return
-
-    print("🚀 Generating 2-Arm Comparative Study Dataset (Commercial LLM vs. P-DONG-RAG)...")
-
-    eval_rows = []
-    unblinding_key = {}
-
-    for v in vignettes:
-        print(f"🔄 Processing Vignette {v['id']}...")
-        
-        arm1_res = generate_arm1_commercial(v)
-        arm2_res = generate_arm2_graphrag(driver, v)
-
-        # Randomize Output A and Output B for double-blind review
-        if random.choice([True, False]):
-            out_a, out_b = arm2_res, arm1_res
-            unblinding_key[v["id"]] = {"Output_A": "P-DONG-RAG (GraphRAG)", "Output_B": "Commercial LLM Control"}
-        else:
-            out_a, out_b = arm1_res, arm2_res
-            unblinding_key[v["id"]] = {"Output_A": "Commercial LLM Control", "Output_B": "P-DONG-RAG (GraphRAG)"}
-
-        eval_rows.append({
-            "Vignette ID": v["id"],
-            "Clinical Vignette Prompt": v["prompt"],
-            "Output A": out_a,
-            "Output B": out_b,
-            "Rating Output A (1-5)": "",
-            "Rating Output B (1-5)": "",
-            "Safety Violation A (0/1)": "",
-            "Safety Violation B (0/1)": "",
-            "Preferred Output (A/B)": ""
-        })
-
-    # Save outputs
-    with open("expert_evaluation_sheet_2arm.csv", "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=eval_rows[0].keys())
-        writer.writeheader()
-        writer.writerows(eval_rows)
-
-    with open("unblinding_key_2arm.json", "w", encoding="utf-8") as f:
-        json.dump(unblinding_key, f, indent=4)
-
-    print("\n✅ 2-Arm Dataset Generation Complete!")
-    print("1. Blinded Sheet for Evaluators: expert_evaluation_sheet_2arm.csv")
-    print("2. Secret Unblinding Key: unblinding_key_2arm.json")
-
-if __name__ == "__main__":
-    main()
+if page=='Ask the evidence':
+    with st.form('query_form'):
+        query=st.text_input('Research question',placeholder='e.g. What do the guidelines state about platelet counts before dental procedures?')
+        cols=st.columns(3)
+        pediatric=cols[0].checkbox('Pediatric-focused sources only',value=True,help='Restricts to S01, S03 and S14. This is a source filter, not an automated judgment of applicability.')
+        flagged=cols[1].checkbox('Include records requiring review',value=True)
+        graph=cols[2].checkbox('Use graph connections',value=True)
+        k=st.slider('Evidence records to retrieve',5,25,10)
+        submitted=st.form_submit_button('Retrieve evidence',type='primary')
+    st.caption('Try: chlorhexidine mucositis · platelet count extraction · fluoride · orthodontic timing · CAR T cytopenia')
+    if submitted:
+        st.session_state['packet']=e.search(query,k,pediatric_only=pediatric,include_flagged=flagged,use_graph=graph)
+    packet=st.session_state.get('packet')
+    if packet and packet.get('dataset_sha256')==e.fingerprint:
+        st.markdown(answer_markdown(packet))
+        st.caption('The short answer reproduces extracted action statements. Exact PDF passages and complete qualifiers follow below. Ranking scores indicate retrieval relevance, not certainty.')
+        evidence,network,related=st.tabs(['Source evidence','Graph & retrieval trace','Linked tension context'])
+        with evidence:
+            for hit in packet['results']:
+                r=hit['record']
+                with st.expander(f"{r['record_id']} · {r['recommended_action'][:110]}"):
+                    record_panel(r)
+        with network:
+            if packet['results']:
+                rid=st.selectbox('Inspect a record',[h['record']['record_id'] for h in packet['results']])
+                st.graphviz_chart(e.subgraph_dot(rid),width='stretch')
+                hit=next(h for h in packet['results'] if h['record']['record_id']==rid)
+                st.json({k:v for k,v in hit.items() if k!='record'})
+                st.caption('Connections express provenance, shared labels or flagged tensions. They are not causal or diagnostic relationships.')
+        with related:
+            for issue in packet['issues']:
+                st.subheader(issue['title']);st.write(issue['explanation'])
+                st.caption('All referenced record IDs: '+', '.join(issue['record_ids']))
+            for r in packet['related']:
+                with st.expander('Related context: '+r['record_id']):record_panel(r)
+            if not packet['issues']:st.info('No pre-flagged within-guideline tension was linked to these retrieved records. This does not prove consistency.')
+        st.download_button('Download this evidence packet',json.dumps(packet,ensure_ascii=False,indent=2),'evidence_packet.json','application/json')
+        st.download_button('Download extractive answer',answer_markdown(packet),'extractive_answer.md','text/markdown')
+elif page=='Evidence library':
+    sources=st.multiselect('Source documents',[m['source_id'] for m in e.data['source_manifest']],format_func=lambda s:next(m['file'] for m in e.data['source_manifest'] if m['source_id']==s))
+    search=st.text_input('Filter action statements')
+    review=st.checkbox('Only records requiring review')
+    rows=[r for r in e.records.values() if (not sources or r['source_id'] in sources) and search.lower() in r['recommended_action'].lower() and (not review or r['extraction_status']=='needs_human_review')]
+    st.write(f'{len(rows)} matching records')
+    st.dataframe(pd.DataFrame([{k:r[k] for k in ['record_id','source_id','recommendation_type','recommended_action','extraction_status']} for r in rows]),hide_index=True,width='stretch')
+    if rows:record_panel(e.records[st.selectbox('Open complete record',[r['record_id'] for r in rows])])
+elif page=='Inconsistencies':
+    st.header('Within-guideline tensions')
+    st.write('These are extraction findings for adjudication. Conditional exceptions and differences in indication must not be counted automatically as confirmed contradictions.')
+    for issue in e.issues.values():
+        with st.expander(f"{issue['issue_id']} · {issue['source_id']} · {issue['title']}"):
+            st.caption(issue['classification']);st.write(issue['explanation'])
+            for rid in issue['record_ids']:
+                if rid in e.records:
+                    r=e.records[rid];st.write(f"**{rid} · PDF p. {r['page_number']['pdf_page']}**");st.write(r['recommended_action'])
+            st.json(issue)
+    st.download_button('Export inconsistency findings',json.dumps(list(e.issues.values()),ensure_ascii=False,indent=2),'inconsistency_findings.json','application/json')
+else:
+    st.header('Methods & reproducibility')
+    st.write('This version is a graph-assisted extractive retrieval baseline. It does not yet use an LLM, vector embeddings, Neo4j, or an automatic clinical reasoning system.')
+    st.markdown('''1. Read the supplied extraction JSON; preserve every source record and qualifier.
+2. Build a property graph linking recommendations, source documents, condition labels, clinical-context labels and flagged tensions.
+3. Retrieve candidate records with BM25-style lexical ranking and a small declared alias dictionary.
+4. Traverse recommendation–condition/issue–recommendation connections to rerank lexically relevant evidence. Related tension records are shown separately, subject to the same filters.
+5. Compose extractive answers from stored action statements, with full supporting passages and identifiers available for inspection.
+6. Abstain when no candidate passes the lexical matching rule. This rule is heuristic and not a validated relevance threshold.''')
+    st.info('The 11 potential tensions are corpus/extraction findings. They are not evidence of model accuracy. Retrieval performance requires an independently adjudicated question set, relevance labels and comparison with the graph-disabled baseline.')
+    st.write(f'Graph: {e.graph.number_of_nodes()} nodes and {e.graph.number_of_edges()} edges.')
+    st.code(e.fingerprint,language=None)
+    st.write('No questions or results are written to a server database. Downloads preserve query, filters, scores, graph paths and dataset fingerprint. The corpus is cached in server memory; use a private deployment for unpublished research.')
+    st.download_button('Export graph nodes and edges',json.dumps({'nodes':[{'id':n,**d} for n,d in e.graph.nodes(data=True)],'edges':[{'source':a,'target':b,**d} for a,b,d in e.graph.edges(data=True)]},ensure_ascii=False),'evidence_graph.json','application/json')
+    st.download_button('Download source manifest',json.dumps(e.data['source_manifest'],ensure_ascii=False,indent=2),'source_manifest.json','application/json')
+    with st.expander('Extraction limitations and unreadable sections'):st.json(e.data['sections_that_could_not_be_read_or_searched'])
