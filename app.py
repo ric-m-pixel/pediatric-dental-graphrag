@@ -3,10 +3,38 @@ import json, io, hashlib
 import pandas as pd
 import streamlit as st
 from engine import EvidenceEngine, load_dataset, answer_markdown
+from private_store import load_private_corpus, password_matches, auth_stamp
 
 st.set_page_config(page_title='Oral Oncology Evidence Lab',page_icon='🔎',layout='wide')
 st.markdown('''<style>.stApp{background:#f6f9fc}h1,h2,h3{color:#132c46}div[data-testid="stMetric"]{background:white;border:1px solid #dce5ed;padding:18px;border-radius:12px}blockquote{border-left:3px solid #168b83!important;background:#edf7f5;padding:12px!important}section[data-testid="stSidebar"]{background:#edf2f7}.stButton>button[kind="primary"]{background:#086f69;border-color:#086f69}</style>''',unsafe_allow_html=True)
-@st.cache_resource
+# Fail closed before loading evidence, rendering navigation, or offering downloads.
+try:
+    app_password = st.secrets.get('APP_PASSWORD', '')
+except FileNotFoundError:
+    app_password = ''
+if not isinstance(app_password, str) or len(app_password) < 16:
+    st.title('Private Evidence Lab')
+    st.info('Owner setup required: add the supplied private settings to Streamlit Secrets. Evidence stays locked until an access password is configured.')
+    st.stop()
+if st.session_state.get('authenticated_for') != auth_stamp(app_password):
+    st.session_state.pop('packet', None)
+    st.title('Private Evidence Lab')
+    with st.form('private_login'):
+        st.text_input('Research access password', type='password', key='login_password')
+        login = st.form_submit_button('Unlock evidence')
+    if login:
+        entered = st.session_state.pop('login_password', '')
+        if password_matches(entered, app_password):
+            st.session_state['authenticated_for'] = auth_stamp(app_password)
+            st.rerun()
+        else:
+            st.error('Incorrect access password.')
+    st.stop()
+if st.sidebar.button('Lock session'):
+    st.session_state.clear()
+    st.rerun()
+
+@st.cache_resource(max_entries=4)
 def engine_from_bytes(raw):return EvidenceEngine(json.loads(raw))
 with st.sidebar:
     st.title('Evidence Lab')
@@ -17,11 +45,19 @@ with st.sidebar:
     st.write('Source wording and qualifiers remain visible. No external clinical recommendations or language model are used.')
     uploaded=st.file_uploader('Load extraction JSON',type=['json'],help='Processed in this app session. Use the extraction file from this project.')
 path=Path(__file__).parent/'data/guideline_recommendations.json'
-if uploaded:raw=uploaded.getvalue()
-elif path.exists():raw=path.read_bytes()
+if uploaded:
+    raw=uploaded.getvalue()
+    st.sidebar.caption('Session upload active')
+elif 'knowledge_base' in st.secrets:
+    try:
+        raw=load_private_corpus(st.secrets['knowledge_base'])
+    except ValueError as ex:
+        st.error(str(ex));st.stop()
+    st.sidebar.success('Private knowledge base loaded automatically')
+elif path.exists():
+    raw=path.read_bytes()
 else:
-    st.title('Oral Oncology Evidence Lab')
-    st.info('Load guideline_recommendations.json using the sidebar to start. The app code can be hosted separately from the research corpus.')
+    st.info('Owner setup required: the private knowledge base file is missing.')
     st.stop()
 try:
     if len(raw)>20_000_000:raise ValueError('File must be under 20 MB.')
@@ -114,7 +150,7 @@ else:
     st.info('The 11 potential tensions are corpus/extraction findings. They are not evidence of model accuracy. Retrieval performance requires an independently adjudicated question set, relevance labels and comparison with the graph-disabled baseline.')
     st.write(f'Graph: {e.graph.number_of_nodes()} nodes and {e.graph.number_of_edges()} edges.')
     st.code(e.fingerprint,language=None)
-    st.write('No questions or results are written to a server database. Downloads preserve query, filters, scores, graph paths and dataset fingerprint. The corpus is cached in server memory; use a private deployment for unpublished research.')
+    st.write('No questions or results are written to a server database. Downloads preserve query, filters, scores, graph paths and dataset fingerprint. The corpus is loaded from private deployment settings into server memory after password authentication. Lock the session when finished. Downloaded exports contain research evidence.')
     st.download_button('Export graph nodes and edges',json.dumps({'nodes':[{'id':n,**d} for n,d in e.graph.nodes(data=True)],'edges':[{'source':a,'target':b,**d} for a,b,d in e.graph.edges(data=True)]},ensure_ascii=False),'evidence_graph.json','application/json')
     st.download_button('Download source manifest',json.dumps(e.data['source_manifest'],ensure_ascii=False,indent=2),'source_manifest.json','application/json')
     with st.expander('Extraction limitations and unreadable sections'):st.json(e.data['sections_that_could_not_be_read_or_searched'])

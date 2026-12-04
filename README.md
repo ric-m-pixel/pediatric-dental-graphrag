@@ -11,16 +11,20 @@ python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Load `guideline_recommendations.json` using the sidebar. Alternatively place it in `data/guideline_recommendations.json` before running. The full extraction file is intentionally excluded from this public code repository. It contains extensive source quotations and unpublished review annotations. Uploading it to the running app does not commit it to GitHub. It is processed in server memory, so choose app access settings appropriate for your research. No API key or database password is needed.
+## Private deployment
 
-## Deploy on Streamlit Community Cloud
+The public repository contains app code only: no corpus, encoded corpus, passwords, or decryption keys. The knowledge base lives entirely in the separately supplied private Streamlit Secrets settings.
 
-1. Sign in at https://share.streamlit.io and connect the repository.
-2. Select the `extractive-evidence-v1` branch and `app.py` as the entry point.
-3. Choose Python 3.12 in Advanced settings and deploy. No secrets are required.
-4. Open the deployed URL and load the supplied extraction JSON from the sidebar.
+1. On Streamlit Community Cloud, choose repository `ric-m-pixel/pediatric-dental-graphrag`, branch `extractive-evidence-v1`, entry point `app.py`, and Python 3.12.
+2. Paste the **entire** separately supplied private TOML file into Advanced settings > Secrets (or Settings > Secrets for an existing app). Never commit that file to GitHub.
+3. Save and deploy. Enter the file's `APP_PASSWORD` value on the app's login page.
+4. The corpus loads automatically on every app restart. No article upload or language-model API key is required.
 
-If a private repository is used instead, the corpus can be placed in `data/` to load automatically. Do not publish the corpus in a public repository without deciding its appropriate audience.
+The settings file is approximately 297 KB. It contains a randomly generated access password and a `[knowledge_base]` section containing the compressed extraction and its SHA-256 integrity checksum. Compression and base64 are not encryption: this file must stay private. The nested section avoids exporting the large corpus as an environment variable. Community Cloud acceptance of these settings must be verified when deployed; this repository's checks validate local Streamlit loading and retrieval.
+
+For local development only, put these settings in the ignored `.streamlit/secrets.toml`. Missing passwords, incorrect passwords and corrupted settings fail closed before evidence is displayed. A password change invalidates existing sessions on their next rerun. Use **Lock session** to clear the current session.
+
+This is shared-password access, not individual user accounts. Anyone given the password can query and download the corpus. Keep the settings file and original extraction backed up privately. After authentication, the optional sidebar JSON upload overrides the corpus for that session. The plaintext fallback `data/guideline_recommendations.json` is for local development and remains ignored. Queries are not written to disk; evidence is cached in server memory. The application makes no clinical or language-model network requests.
 
 ## Features
 
