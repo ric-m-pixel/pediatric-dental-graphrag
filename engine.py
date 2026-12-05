@@ -4,6 +4,8 @@ from pathlib import Path
 from collections import Counter, defaultdict
 import networkx as nx
 
+ENGINE_VERSION = '0.1.2'
+
 STOP=set('the a an of and or in to for with is are be should may can what when how do does about patients patient cancer dental oral recommendations recommendation please me tell from on at by as it this that during'.split())
 ALIASES={'anc':['neutrophil','neutropenia'],'hsct':['hct','transplantation'],'hct':['hsct','transplantation'],'radiotherapy':['radiation'],'rt':['radiation'],'dry':['xerostomia','hyposalivation'],'mouthwash':['rinse'],'platelets':['platelet','thrombocytopenia'],'brushing':['brush','toothbrush'],'children':['pediatric','paediatric'],'chemo':['chemotherapy'],'chx':['chlorhexidine']}
 # Lexical variants only: these do not encode clinical recommendations.
@@ -68,7 +70,7 @@ class EvidenceEngine:
             direct=hygiene & set(tokens(self.records[rid]['recommended_action']))
             enough=covered>=min(2,max(1,math.ceil(len(base)/2))) or bool(direct)
             if score>0 and enough:scores[rid]=score;coverage[rid]=sorted(matched)
-        if not scores:return {'query':query,'results':[],'issues':[],'related':[],'mode':'extractive','dataset_sha256':self.fingerprint}
+        if not scores:return {'query':query,'results':[],'issues':[],'related':[],'mode':'extractive','dataset_sha256':self.fingerprint,'engine_version':ENGINE_VERSION}
         seeds=sorted(scores,key=lambda rid:(-scores[rid],rid))[:5];boost=defaultdict(float);paths=defaultdict(list)
         if use_graph:
             for seed in seeds:
@@ -86,7 +88,7 @@ class EvidenceEngine:
         for i in issues:
             for rid in i['record_ids']:
                 if rid not in ordered and rid in allowed and len(related)<12 and rid not in [r['record_id'] for r in related]:related.append(self.records[rid])
-        return {'query':query,'results':results,'issues':issues,'related':related,'mode':'extractive','dataset_sha256':self.fingerprint,'filters':{'source_ids':list(source_ids),'pediatric_only':pediatric_only,'include_flagged':include_flagged,'types':list(types),'use_graph':use_graph},'engine_version':'0.1.1'}
+        return {'query':query,'results':results,'issues':issues,'related':related,'mode':'extractive','dataset_sha256':self.fingerprint,'filters':{'source_ids':list(source_ids),'pediatric_only':pediatric_only,'include_flagged':include_flagged,'types':list(types),'use_graph':use_graph},'engine_version':ENGINE_VERSION}
 
     def subgraph_dot(self,rid):
         nodes={rid};nodes.update(self.graph.neighbors(rid))

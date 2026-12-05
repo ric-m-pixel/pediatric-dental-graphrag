@@ -2,7 +2,7 @@ from pathlib import Path
 import json, io, hashlib
 import pandas as pd
 import streamlit as st
-from engine import EvidenceEngine, load_dataset, answer_markdown
+from engine import EvidenceEngine, load_dataset, answer_markdown, ENGINE_VERSION
 from private_store import load_private_corpus, password_matches, auth_stamp
 
 st.set_page_config(page_title='Oral Oncology Evidence Lab',page_icon='🔎',layout='wide')
@@ -35,13 +35,13 @@ if st.sidebar.button('Lock session'):
     st.rerun()
 
 @st.cache_resource(max_entries=4)
-def engine_from_bytes(raw):return EvidenceEngine(json.loads(raw))
+def engine_from_bytes(raw, engine_version):return EvidenceEngine(json.loads(raw))
 with st.sidebar:
     st.title('Evidence Lab')
     st.caption('PEDIATRIC ORAL ONCOLOGY')
     page=st.radio('Workspace',['Ask the evidence','Evidence library','Inconsistencies','Methods & export'])
     st.divider()
-    st.caption('Research extraction · v0.1')
+    st.caption(f'Retrieval engine · {ENGINE_VERSION}')
     st.write('Source wording and qualifiers remain visible. No external clinical recommendations or language model are used.')
     uploaded=st.file_uploader('Load extraction JSON',type=['json'],help='Processed in this app session. Use the extraction file from this project.')
 path=Path(__file__).parent/'data/guideline_recommendations.json'
@@ -61,7 +61,7 @@ else:
     st.stop()
 try:
     if len(raw)>20_000_000:raise ValueError('File must be under 20 MB.')
-    e=engine_from_bytes(raw)
+    e=engine_from_bytes(raw, ENGINE_VERSION)
 except (ValueError,KeyError,TypeError) as ex:
     st.error('The extraction JSON is invalid or incompatible. Load the original project extraction file.');st.stop()
 st.title('Oral Oncology Evidence Lab')
@@ -94,6 +94,10 @@ if page=='Ask the evidence':
     if submitted:
         st.session_state['packet']=e.search(query,k,pediatric_only=pediatric,include_flagged=flagged,use_graph=graph)
     packet=st.session_state.get('packet')
+    if packet and packet.get('engine_version') != ENGINE_VERSION:
+        st.session_state.pop('packet', None)
+        packet=None
+        st.info('The search engine has updated. Please submit your question again.')
     if packet and packet.get('dataset_sha256')==e.fingerprint:
         st.markdown(answer_markdown(packet))
         st.caption('The short answer reproduces extracted action statements. Exact PDF passages and complete qualifiers follow below. Ranking scores indicate retrieval relevance, not certainty.')
