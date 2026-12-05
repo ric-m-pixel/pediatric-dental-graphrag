@@ -6,8 +6,15 @@ import networkx as nx
 
 STOP=set('the a an of and or in to for with is are be should may can what when how do does about patients patient cancer dental oral recommendations recommendation please me tell from on at by as it this that during'.split())
 ALIASES={'anc':['neutrophil','neutropenia'],'hsct':['hct','transplantation'],'hct':['hsct','transplantation'],'radiotherapy':['radiation'],'rt':['radiation'],'dry':['xerostomia','hyposalivation'],'mouthwash':['rinse'],'platelets':['platelet','thrombocytopenia'],'brushing':['brush','toothbrush'],'children':['pediatric','paediatric'],'chemo':['chemotherapy'],'chx':['chlorhexidine']}
+# Lexical variants only: these do not encode clinical recommendations.
+WORD_FORMS = {word: canonical for canonical, words in {
+    'brush': ['brush', 'brushing', 'brushes', 'brushed', 'toothbrush', 'toothbrushes', 'toothbrushing'],
+    'floss': ['floss', 'flossing', 'flossed', 'flosses'],
+}.items() for word in words}
+STOP.update('my your their our child could would advice need want know use using explain'.split())
+
 def tokens(text):
-    return [t for t in re.findall(r'[a-z0-9]+',text.lower()) if t not in STOP and len(t)>1]
+    return [WORD_FORMS.get(t, t) for t in re.findall(r'[a-z0-9]+',text.lower()) if t not in STOP and len(t)>1]
 
 def load_dataset(path=None):
     return json.loads(Path(path or Path(__file__).parent/'data/guideline_recommendations.json').read_text())
@@ -45,7 +52,7 @@ class EvidenceEngine:
 
     def search(self,query,k=10,source_ids=(),pediatric_only=False,include_flagged=True,types=(),use_graph=True):
         query=query.strip()[:2000];base=set(tokens(query));expanded=set(base)
-        for t in base:expanded.update(ALIASES.get(t,[]))
+        for t in base:expanded.update(tokens(' '.join(ALIASES.get(t,[]))))
         allowed={rid for rid,r in self.records.items() if self.permitted(r,source_ids,pediatric_only,include_flagged,types)}
         scores={};coverage={}
         for rid in allowed:
@@ -53,8 +60,13 @@ class EvidenceEngine:
             for t in matched:
                 idf=math.log(1+(len(self.records)-self.df[t]+.5)/(self.df[t]+.5))
                 score+=idf*tf[t]*2.5/(tf[t]+1.5*(.25+.75*self.length[rid]/self.avg))*(1 if t in base else .55)
-            # At least half the distinct clinical query terms or two terms for longer queries.
-            enough=len(base & tf.keys())>=min(2,max(1,math.ceil(len(base)/2))) or (len(base)==1 and matched)
+            # Count lexical alternatives toward coverage. For basic hygiene questions,
+            # a direct action match remains eligible despite conversational wording.
+            groups=[{t} | set(tokens(' '.join(ALIASES.get(t,[])))) for t in base]
+            covered=sum(bool(group & tf.keys()) for group in groups)
+            hygiene=base & {'brush','floss'}
+            direct=hygiene & set(tokens(self.records[rid]['recommended_action']))
+            enough=covered>=min(2,max(1,math.ceil(len(base)/2))) or bool(direct)
             if score>0 and enough:scores[rid]=score;coverage[rid]=sorted(matched)
         if not scores:return {'query':query,'results':[],'issues':[],'related':[],'mode':'extractive','dataset_sha256':self.fingerprint}
         seeds=sorted(scores,key=lambda rid:(-scores[rid],rid))[:5];boost=defaultdict(float);paths=defaultdict(list)
@@ -74,7 +86,7 @@ class EvidenceEngine:
         for i in issues:
             for rid in i['record_ids']:
                 if rid not in ordered and rid in allowed and len(related)<12 and rid not in [r['record_id'] for r in related]:related.append(self.records[rid])
-        return {'query':query,'results':results,'issues':issues,'related':related,'mode':'extractive','dataset_sha256':self.fingerprint,'filters':{'source_ids':list(source_ids),'pediatric_only':pediatric_only,'include_flagged':include_flagged,'types':list(types),'use_graph':use_graph},'engine_version':'0.1.0'}
+        return {'query':query,'results':results,'issues':issues,'related':related,'mode':'extractive','dataset_sha256':self.fingerprint,'filters':{'source_ids':list(source_ids),'pediatric_only':pediatric_only,'include_flagged':include_flagged,'types':list(types),'use_graph':use_graph},'engine_version':'0.1.1'}
 
     def subgraph_dot(self,rid):
         nodes={rid};nodes.update(self.graph.neighbors(rid))
